@@ -5,6 +5,7 @@ import './App.css'
 
 type VoicingMode = 'shell' | 'rootless' | 'drop2' | 'quartal'
 type SoundPalette = 'grand' | 'rhodes' | 'pad'
+type RhythmPatternId = 'block' | 'arp-up' | 'split' | 'pop-bounce'
 
 type ProgressionPreset = {
   id: string
@@ -111,6 +112,13 @@ const VOICING_MODES: { id: VoicingMode; label: string; hint: string }[] = [
   { id: 'quartal', label: 'Quartal', hint: 'Stacked fourths for modern sparkle.' },
 ]
 
+const RHYTHM_PATTERNS: { id: RhythmPatternId; label: string; hint: string }[] = [
+  { id: 'block', label: 'Block', hint: 'One hit, let it bloom.' },
+  { id: 'arp-up', label: 'Arp Up', hint: '8th-note ascending arpeggio.' },
+  { id: 'split', label: 'Split Hands', hint: 'Left hits root/guide, right replies.' },
+  { id: 'pop-bounce', label: 'Pop Bounce', hint: '1 & - 2 & - 3 & - 4 push.' },
+]
+
 const inflateRomanQuality = (roman: string) => {
   const match = roman.match(/^([b#]*[ivIV]+)(.*)$/)
   if (!match) return roman
@@ -148,6 +156,7 @@ type PianoKey = {
 const WHITE_WIDTH = 28
 const BLACK_WIDTH = 18
 const PIANO_HEIGHT = 220
+const DEFAULT_PATTERN: RhythmPatternId = 'block'
 
 const buildRoleMap = (chordSymbol: string) => {
   const chord = Chord.get(chordSymbol)
@@ -233,6 +242,64 @@ const voiceChord = (chordSymbol: string, mode: VoicingMode, splitHands: boolean)
     const role = roleMap[item.pc] || 'tension'
     const hand = splitHands ? (item.midi < 60 || idx < 2 ? 'left' : 'right') : item.midi < 57 ? 'left' : 'right'
     return { ...item, role, hand }
+  })
+}
+
+type PatternEvent = {
+  offset: string
+  duration: string
+  hand?: 'left' | 'right'
+  order?: 'asc' | 'desc' | 'asIs'
+  includeRoles?: VoicedNote['role'][]
+}
+
+const orderNotes = (notes: VoicedNote[], order: PatternEvent['order']) => {
+  if (order === 'asc') return [...notes].sort((a, b) => a.midi - b.midi)
+  if (order === 'desc') return [...notes].sort((a, b) => b.midi - a.midi)
+  return notes
+}
+
+const filterHand = (notes: VoicedNote[], hand?: 'left' | 'right') =>
+  hand ? notes.filter((n) => n.hand === hand) : notes
+
+const filterRoles = (notes: VoicedNote[], roles?: VoicedNote['role'][]) =>
+  roles && roles.length ? notes.filter((n) => roles.includes(n.role)) : notes
+
+const getPatternEvents = (pattern: RhythmPatternId): PatternEvent[] => {
+  switch (pattern) {
+    case 'arp-up':
+      return [
+        { offset: '0:0', duration: '8n', order: 'asc' },
+        { offset: '0:1', duration: '8n', order: 'asc' },
+        { offset: '0:2', duration: '8n', order: 'asc' },
+        { offset: '0:3', duration: '8n', order: 'asc' },
+      ]
+    case 'split':
+      return [
+        { offset: '0:0', duration: '4n', hand: 'left', includeRoles: ['root', 'guide'] },
+        { offset: '0:2', duration: '4n', hand: 'right', includeRoles: ['guide', 'tension'] },
+      ]
+    case 'pop-bounce':
+      return [
+        { offset: '0:0', duration: '8n', hand: 'left', includeRoles: ['root', 'guide'] },
+        { offset: '0:1.5', duration: '8n', hand: 'right', includeRoles: ['tension', 'guide'] },
+        { offset: '0:2', duration: '8n', hand: 'left', includeRoles: ['root', 'guide'] },
+        { offset: '0:2.5', duration: '8n', hand: 'right', includeRoles: ['tension', 'guide'] },
+      ]
+    case 'block':
+    default:
+      return [{ offset: '0:0', duration: '1m' }]
+  }
+}
+
+const playPattern = (voiced: VoicedNote[], pattern: RhythmPatternId, synth: Tone.PolySynth | Tone.Sampler, startTime?: number) => {
+  const events = getPatternEvents(pattern)
+  events.forEach((evt) => {
+    const pool = filterRoles(filterHand(voiced, evt.hand), evt.includeRoles)
+    const notes = orderNotes(pool, evt.order).map((n) => n.label)
+    if (!notes.length) return
+    const time = startTime !== undefined ? startTime + Tone.Time(evt.offset).toSeconds() : undefined
+    synth.triggerAttackRelease(notes, evt.duration, time)
   })
 }
 
@@ -393,6 +460,7 @@ function App() {
   const [bpm, setBpm] = useState<number>(78)
   const [sound, setSound] = useState<SoundPalette>('grand')
   const [splitHands, setSplitHands] = useState<boolean>(true)
+  const [rhythmPattern, setRhythmPattern] = useState<RhythmPatternId>(DEFAULT_PATTERN)
   const [isPlaying, setIsPlaying] = useState<boolean>(false)
   const [currentChordIndex, setCurrentChordIndex] = useState<number>(0)
   const [activeNotes, setActiveNotes] = useState<VoicedNote[]>([])
@@ -440,7 +508,7 @@ function App() {
       return
     }
     let step = 0
-    const loopId = Tone.Transport.scheduleRepeat(async (time) => {
+    const loopId = Tone.Transport.scheduleRepeat(async () => {
       const chordSymbol = progressionChords[step % progressionChords.length]
       const voiced = voiceChord(chordSymbol, voicingMode, splitHands)
       setActiveNotes(voiced)
@@ -448,11 +516,9 @@ function App() {
       if (Tone.context.state !== 'running') {
         await Tone.start()
       }
-      synthRef.current?.triggerAttackRelease(
-        voiced.map((n) => n.label),
-        '1n',
-        time,
-      )
+      if (synthRef.current) {
+        playPattern(voiced, rhythmPattern, synthRef.current, Tone.now())
+      }
       step += 1
     }, '1m')
     Tone.Transport.start()
@@ -460,7 +526,7 @@ function App() {
       Tone.Transport.stop()
       Tone.Transport.cancel(loopId)
     }
-  }, [isPlaying, progressionChords, voicingMode, splitHands])
+  }, [isPlaying, progressionChords, voicingMode, splitHands, rhythmPattern])
 
   const triggerChord = async (index: number, modeOverride?: VoicingMode) => {
     const chordSymbol = progressionChords[index]
@@ -472,7 +538,9 @@ function App() {
     if (Tone.context.state !== 'running') {
       await Tone.start()
     }
-    synthRef.current?.triggerAttackRelease(voiced.map((n) => n.label), '2n')
+    if (synthRef.current) {
+      playPattern(voiced, rhythmPattern, synthRef.current, Tone.now() + 0.05)
+    }
   }
 
   return (
@@ -608,6 +676,24 @@ function App() {
               <small>{mode.hint}</small>
             </button>
           ))}
+        </div>
+        <div className="rhythm-modes">
+          <p className="microcopy">Rhythm pattern</p>
+          <div className="pill-row">
+            {RHYTHM_PATTERNS.map((pat) => (
+              <button
+                key={pat.id}
+                className={rhythmPattern === pat.id ? 'pill active' : 'pill'}
+                onClick={() => {
+                  setRhythmPattern(pat.id)
+                  triggerChord(currentChordIndex)
+                }}
+              >
+                <span className="pill-label">{pat.label}</span>
+                <small>{pat.hint}</small>
+              </button>
+            ))}
+          </div>
         </div>
       </section>
 
